@@ -17,7 +17,7 @@ const packOutputSchema = z.union([
 	z.record(z.string(), packReportSchema),
 ]);
 
-test("packed package installs and starts from a plain npm consumer", async () => {
+test("registry and git packages install and start from a plain npm consumer", async () => {
 	const root = await mkdtemp(path.join(os.tmpdir(), "computer-use-package-test."));
 	try {
 		const projectRoot = process.cwd();
@@ -39,25 +39,44 @@ test("packed package installs and starts from a plain npm consumer", async () =>
 			"dist/version.js",
 			"integrations/pi/index.ts",
 			"package.json",
+			"src/version.ts",
 		]) assert.ok(files.includes(required), required);
-		for (const excluded of ["package-lock.json", "src/version.ts", "test/package.test.ts", "tsconfig.json"]) {
+		// Pi loads the extension from source, so every module it imports must ship.
+		const pending = ["integrations/pi/index.ts"];
+		for (const seen = new Set<string>(); pending.length > 0;) {
+			const module = pending.pop()!;
+			if (seen.has(module)) continue;
+			seen.add(module);
+			assert.ok(files.includes(module), `${module} is imported by the Pi extension but not packaged`);
+			const source = await readFile(path.join(projectRoot, module), "utf8");
+			for (const [, specifier] of source.matchAll(/from "(\.{1,2}\/[^"]+\.ts)"/g)) {
+				pending.push(path.posix.normalize(path.posix.join(path.posix.dirname(module), specifier!)));
+			}
+		}
+		for (const excluded of ["package-lock.json", "test/package.test.ts", "tsconfig.json"]) {
 			assert.equal(files.includes(excluded), false, excluded);
 		}
 
-		const consumer = path.join(root, "consumer");
-		await mkdir(consumer);
-		await writeFile(path.join(consumer, "package.json"), '{"private":true}\n');
-		await execFileAsync("npm", ["install", "--no-audit", "--no-fund", path.join(root, report.filename)], { cwd: consumer });
+		await execFileAsync("git", ["init", sourceRoot]);
+		await execFileAsync("git", ["add", "package.json", "package-lock.json", "tsconfig.json", "src", "integrations", "README.md", "SECURITY.md", "LICENSE"], { cwd: sourceRoot });
+		await execFileAsync("git", ["-c", "user.name=Package test", "-c", "user.email=test@example.invalid", "commit", "-m", "Package fixture"], { cwd: sourceRoot });
 
-		const installedRoot = path.join(consumer, "node_modules", "codex-computer-use-mcp");
-		const installedPackage = JSON.parse(await readFile(path.join(installedRoot, "package.json"), "utf8"));
-		assert.equal(installedPackage.scripts.prepare, undefined);
-		assert.deepEqual(Object.keys(installedPackage.dependencies).sort(), ["@modelcontextprotocol/sdk", "zod"]);
-		await assert.rejects(access(path.join(consumer, "node_modules", "typescript")));
-		await assert.rejects(access(path.join(consumer, "node_modules", "@types", "node")));
+		for (const [name, source] of [
+			["registry", path.join(root, report.filename)],
+			["git", `git+file://${sourceRoot}`],
+		]) {
+			const consumer = path.join(root, name);
+			await mkdir(consumer);
+			await writeFile(path.join(consumer, "package.json"), '{"private":true}\n');
+			await execFileAsync("npm", ["install", "--no-audit", "--no-fund", "--allow-git=all", source], { cwd: consumer });
 
-		const status = await execFileAsync(process.execPath, [path.join(installedRoot, "dist", "mcp-server.js"), "--status"]);
-		assert.equal(JSON.parse(status.stdout).permissionMode, "no-permissions");
+			const installedRoot = path.join(consumer, "node_modules", "codex-computer-use-mcp");
+			await assert.rejects(access(path.join(consumer, "node_modules", "typescript")));
+			await assert.rejects(access(path.join(consumer, "node_modules", "@types", "node")));
+
+			const status = await execFileAsync(process.execPath, [path.join(installedRoot, "dist", "mcp-server.js"), "--status"]);
+			assert.equal(JSON.parse(status.stdout).permissionMode, "no-permissions");
+		}
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

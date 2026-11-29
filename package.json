@@ -1,7 +1,7 @@
 {
   "name": "codex-computer-use-mcp",
-  "version": "0.5.2",
-  "description": "Expose the official macOS Computer Use tools directly to Pi and MCP clients without a nested model.",
+  "version": "0.7.1",
+  "description": "Give Pi and MCP clients the official macOS Computer Use runtime that ChatGPT uses, without a nested model.",
   "author": "Thomas Mustier",
   "license": "MIT",
   "type": "module",
@@ -28,7 +28,8 @@
   },
   "files": [
     "dist",
-    "integrations/pi/index.ts",
+    "src",
+    "integrations/pi",
     "README.md",
     "SECURITY.md",
     "LICENSE"
@@ -38,30 +39,25 @@
     "lint": "oxlint --deny-warnings",
     "check": "npm run lint && tsc -p tsconfig.json --noEmit",
     "pretest": "npm run build",
-    "test": "node --test test/*.test.ts",
-    "prepack": "npm run build",
+    "test": "node --test test/*.test.ts test/legacy/*.test.ts",
+    "prepare": "npm run build",
     "prepublishOnly": "npm run check && npm run check:pi && npm test",
-    "check:pi": "npm run build && npx tsc --ignoreConfig --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --skipLibCheck --types node integrations/pi/index.ts"
+    "check:pi": "npx tsc --ignoreConfig --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --skipLibCheck --allowImportingTsExtensions --types node integrations/pi/index.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.29.0",
+    "@modelcontextprotocol/sdk": "1.32.1",
     "zod": "4.4.3"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-coding-agent": ">=0.99.0"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {
       "optional": true
-    },
-    "@earendil-works/pi-tui": {
-      "optional": true
     }
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "0.80.7",
-    "@earendil-works/pi-tui": "0.80.7",
+    "@earendil-works/pi-coding-agent": "1.2.0",
     "@oxlint/plugins": "1.79.0",
     "@types/node": "24.13.3",
     "oxlint": "1.79.0",

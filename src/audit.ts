@@ -1,13 +1,15 @@
 import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import path from "node:path";
-import type { DirectMethod } from "./tools.ts";
+import type { DirectMethod } from "./legacy/tools.ts";
+import type { CuaReplTool } from "./tools.ts";
 
 export interface AuditRecord {
 	timestamp: string;
 	runId: string;
-	method: DirectMethod | "invalid_request";
-	app: string | null;
+	method: CuaReplTool | DirectMethod | "invalid_request";
+	/** Hashed target app, recorded by the deprecated typed-tool route only. */
+	app?: string | null;
 	inputBytes: number;
 	outcome: string;
 	durationMs: number;

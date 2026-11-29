@@ -1,23 +1,39 @@
+import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import type { DirectMethod, DirectToolArguments, JsonObject, JsonValue } from "./tools.ts";
+import type { CuaReplArguments, CuaReplTool, JsonObject, JsonValue } from "./tools.ts";
 import { PACKAGE_VERSION } from "./version.ts";
 
-const DEFAULT_CODEX_PATHS = [
-	"/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-	"/Applications/ChatGPT.app/Contents/Resources/codex",
+const CODEX_RELATIVE_PATHS = [
+	"Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+	"Contents/Resources/codex",
 ];
-const COMPUTER_USE_PLUGIN_ROOT =
-	"/Applications/ChatGPT.app/Contents/Resources/plugins/openai-bundled/plugins/computer-use";
 const COMPUTER_USE_APP_RELATIVE_PATH = "computer-use/Codex Computer Use.app";
-const CLIENT_RELATIVE_PATH = "Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient";
-const COMPUTER_USE_CLIENT_PATH = path.join(os.userInfo().homedir, ".codex", COMPUTER_USE_APP_RELATIVE_PATH, CLIENT_RELATIVE_PATH);
+const SERVICE_RELATIVE_PATH = "Contents/MacOS/SkyComputerUseService";
+const CUA_REPL_CACHE_RELATIVE_PATH = ".codex/plugins/cache/openai-bundled/unified-computer-use";
+const CUA_REPL_SERVER = "cua_repl";
+// node_repl flag that ChatGPT 26.1120 and later passes. It makes the runtime ask ChatGPT's browser
+// access grant host even when no executor identity is set, so every browser call fails without ChatGPT.
+const REQUIRE_BROWSER_ACCESS_FLAG = "--require-browser-access";
+const CHATGPT_APP_BUNDLE_ID = "com.openai.codex";
 const OPENAI_TEAM_ID = "2DC432GLL2";
+// agent-default (not a user rule): 2026-11-04. codesign can take longer than 10s after updates or under load.
+const VERIFY_COMMAND_TIMEOUT_MS = 30_000;
+
+function outOfStepHint(codexVersion?: string): string {
+	const versions = `codex-computer-use-mcp ${PACKAGE_VERSION}${codexVersion ? `, ${codexVersion}` : ""}`;
+	return `ChatGPT and codex-computer-use-mcp may be out of step (${versions}). Open ChatGPT so it can install updates (\`open -a ChatGPT\`), update codex-computer-use-mcp to its latest release, restart Pi or the MCP client, then retry. If it still fails, tell the user.`;
+}
+
+// What official node_repl reports when the shared Computer Use service does not answer.
+const STUCK_SERVICE_ERROR = "Sky Computer Use native pipe startup failed";
+const STUCK_SERVICE_HINT = "The Computer Use service may be stuck. Restart it with `pkill -f MacOS/SkyComputerUseService` (it relaunches on the next call, with or without ChatGPT running), then retry once. If it fails again, ask the user to relaunch ChatGPT.";
 
 const jsonObjectSchema = z.record(z.string(), z.json());
 const elicitationRequestSchema = z.object({
@@ -91,6 +107,14 @@ class BrokerVerificationError extends Error {
 	}
 }
 
+/** ChatGPT has not written its cua_repl settings for the installed version, so only the older typed tools can run. */
+export class UnifiedRuntimeUnavailableError extends BrokerVerificationError {
+	constructor(message: string) {
+		super(message);
+		this.name = "UnifiedRuntimeUnavailableError";
+	}
+}
+
 export class DirectBrokerCallError extends Error {
 	readonly cleanupVerified: boolean;
 	readonly directCalls: number;
@@ -133,12 +157,19 @@ interface CommandResult {
 type RunSync = (command: string, args: string[]) => CommandResult;
 
 function productionRunSync(command: string, args: string[]): CommandResult {
-	return spawnSync(command, args, { encoding: "utf8", timeout: 10_000 });
+	return spawnSync(command, args, { encoding: "utf8", timeout: VERIFY_COMMAND_TIMEOUT_MS });
 }
 
 function verifySignedBinary(binaryPath: string, runSync: RunSync): void {
+	const name = path.basename(binaryPath);
 	const verify = runSync("/usr/bin/codesign", ["--verify", "--strict", binaryPath]);
-	if (verify.status !== 0) throw new BrokerVerificationError(`Signature verification failed for ${path.basename(binaryPath)}`);
+	if (verify.status === null) {
+		throw new BrokerVerificationError(`Could not check the signature of ${name}: codesign did not finish within ${VERIFY_COMMAND_TIMEOUT_MS / 1000} seconds. ChatGPT may be updating, or the Mac is busy. Wait a minute, then retry.`);
+	}
+	if (verify.status !== 0) {
+		const reason = (verify.stderr ?? "").trim().split("\n")[0].slice(0, 300);
+		throw new BrokerVerificationError(`Signature verification failed for ${name}${reason ? ` (${reason})` : ""}. If ChatGPT is updating, wait for it to finish and retry. Otherwise reinstall ChatGPT from https://chatgpt.com/download.`);
+	}
 	const details = runSync("/usr/bin/codesign", ["-dv", "--verbose=2", binaryPath]);
 	const output = `${details.stdout ?? ""}\n${details.stderr ?? ""}`;
 	if (details.status !== 0 || !new RegExp(`(?:^|\\n)TeamIdentifier=${OPENAI_TEAM_ID}(?:\\n|$)`).test(output)) {
@@ -146,15 +177,9 @@ function verifySignedBinary(binaryPath: string, runSync: RunSync): void {
 	}
 }
 
-export interface OfficialComputerUseClient {
-	clientPath: string;
-	appPath: string;
-	layout: "installed-component" | "legacy-plugin-bundle" | "configured";
-}
-
 const pathConfigSchema = z.object({
 	codexPath: z.string().min(1).optional(),
-	computerUseAppPath: z.string().min(1).optional(),
+	cuaReplConfigPath: z.string().min(1).optional(),
 });
 
 export type OfficialPathConfig = z.infer<typeof pathConfigSchema>;
@@ -174,111 +199,176 @@ export function readOfficialPathConfig(configPath: string): OfficialPathConfig {
 	}
 	const config = pathConfigSchema.safeParse(parsed);
 	if (!config.success) {
-		throw new BrokerVerificationError(`Computer Use config at ${configPath} must set "codexPath" and "computerUseAppPath", when present, to path strings`);
+		throw new BrokerVerificationError(`Computer Use config at ${configPath} must set "codexPath" and "cuaReplConfigPath", when present, to path strings`);
 	}
 	return config.data;
 }
 
-function notFoundError(component: string, checked: string[], key: keyof OfficialPathConfig, hint: string, configPath?: string): BrokerVerificationError {
+function notFoundError(component: string, checked: string[], key: keyof OfficialPathConfig, hint: string, configPath?: string, installedChatGpt?: string): BrokerVerificationError {
 	const where = configPath ? `in ${configPath}` : "in the Computer Use config.json in the state directory";
+	const moved = installedChatGpt ? ` ChatGPT is installed at ${installedChatGpt}; if it is up to date, an update may have moved this file. ${outOfStepHint()}` : "";
 	return new BrokerVerificationError(
-		`${component} was not found. Checked: ${checked.join(", ")}. ${hint} Then set "${key}" to its absolute path ${where}.`,
+		`${component} was not found. Checked: ${checked.join(", ")}. ${hint}${moved} If it is installed elsewhere, set "${key}" to its absolute path ${where}, or remove "${key}" to restore automatic discovery.`,
 	);
 }
 
-interface ResolveOfficialComputerUseClientOptions {
+function defaultChatGptAppPaths(userHome = os.userInfo().homedir): string[] {
+	return ["/Applications/ChatGPT.app", path.join(userHome, "Applications", "ChatGPT.app")];
+}
+
+/**
+ * The default locations first, then any other app Spotlight indexes under ChatGPT's bundle ID, such as
+ * an install still named Codex.app because the separate classic ChatGPT app occupies ChatGPT.app.
+ */
+function installedChatGptAppPaths(defaultApps: string[], runSync: RunSync): string[] {
+	const indexed = runSync("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == "${CHATGPT_APP_BUNDLE_ID}"`]);
+	const indexedApps = indexed.status === 0 ? (indexed.stdout ?? "").split("\n").filter((line) => line.endsWith(".app")) : [];
+	return [...new Set([...defaultApps, ...indexedApps])];
+}
+
+interface ResolveOfficialOptions {
 	/** Test-only OS-account home override. Production never reads HOME or CODEX_HOME. */
 	userHome?: string;
-	/** Test-only legacy root override. */
-	legacyPluginRoot?: string;
-	/** Test-only default Codex locations override. */
-	defaultCodexPaths?: string[];
+	/** Test-only override of the default ChatGPT app locations. */
+	chatGptAppPaths?: string[];
 	configPath?: string;
 	runSync?: RunSync;
 }
 
-function checkedCandidate(appPath: string, clientPath: string, layout: OfficialComputerUseClient["layout"], runSync: RunSync): OfficialComputerUseClient | undefined {
-	if (!existsSync(clientPath)) return undefined;
-	let canonicalApp: string;
-	let canonicalClient: string;
-	try {
-		canonicalApp = realpathSync(appPath);
-		canonicalClient = realpathSync(clientPath);
-	} catch {
-		throw new BrokerVerificationError("Could not resolve the official Computer Use client path");
-	}
-	if (canonicalApp !== path.resolve(appPath) || canonicalClient !== path.resolve(clientPath) || !canonicalClient.startsWith(`${canonicalApp}${path.sep}`)) {
-		throw new BrokerVerificationError("Official Computer Use client path was not canonical");
-	}
-	verifySignedBinary(canonicalClient, runSync);
-	return { appPath: canonicalApp, clientPath: canonicalClient, layout };
-}
-
-/** Resolve the configured client, or else the two reviewed official layouts, preferring ChatGPT's current installed-component contract. */
-export function resolveOfficialComputerUseClient(options: ResolveOfficialComputerUseClientOptions = {}): OfficialComputerUseClient {
+/** Find the configured Codex app-server executable, or else the first default ChatGPT location that exists. */
+function locateOfficialCodex(options: ResolveOfficialOptions = {}): string {
 	const runSync = options.runSync ?? productionRunSync;
 	const config = options.configPath ? readOfficialPathConfig(options.configPath) : {};
-	const clientHint = "Find the OpenAI-signed \"Codex Computer Use.app\" installed by ChatGPT.";
-	if (config.computerUseAppPath) {
-		const configuredApp = existsSync(config.computerUseAppPath) ? realpathSync(config.computerUseAppPath) : path.resolve(config.computerUseAppPath);
-		const configured = checkedCandidate(configuredApp, path.join(configuredApp, CLIENT_RELATIVE_PATH), "configured", runSync);
-		if (configured) return configured;
-		throw notFoundError("Official Computer Use client", [path.join(configuredApp, CLIENT_RELATIVE_PATH)], "computerUseAppPath", clientHint, options.configPath);
-	}
-	const userHome = options.userHome ?? os.userInfo().homedir;
-	const canonicalUserHome = existsSync(userHome) ? realpathSync(userHome) : path.resolve(userHome);
-	const currentApp = path.join(canonicalUserHome, ".codex", COMPUTER_USE_APP_RELATIVE_PATH);
-	const current = checkedCandidate(currentApp, path.join(currentApp, CLIENT_RELATIVE_PATH), "installed-component", runSync);
-	if (current) return current;
-
-	const legacyRoot = options.legacyPluginRoot ?? COMPUTER_USE_PLUGIN_ROOT;
-	const canonicalLegacyRoot = existsSync(legacyRoot) ? realpathSync(legacyRoot) : path.resolve(legacyRoot);
-	const legacyApp = path.join(canonicalLegacyRoot, "Codex Computer Use.app");
-	const legacy = checkedCandidate(legacyApp, path.join(legacyApp, CLIENT_RELATIVE_PATH), "legacy-plugin-bundle", runSync);
-	if (legacy) return legacy;
-	throw notFoundError(
-		"Official Computer Use client",
-		[path.join(currentApp, CLIENT_RELATIVE_PATH), path.join(legacyApp, CLIENT_RELATIVE_PATH)],
-		"computerUseAppPath",
-		clientHint,
-		options.configPath,
-	);
-}
-
-/** Resolve the configured Codex app-server executable, or else the first default ChatGPT location that exists. */
-export function resolveOfficialCodex(options: ResolveOfficialComputerUseClientOptions = {}): string {
-	const runSync = options.runSync ?? productionRunSync;
-	const config = options.configPath ? readOfficialPathConfig(options.configPath) : {};
-	const candidates = config.codexPath ? [path.resolve(config.codexPath)] : options.defaultCodexPaths ?? DEFAULT_CODEX_PATHS;
+	const chatGptApps = config.codexPath ? [] : installedChatGptAppPaths(options.chatGptAppPaths ?? defaultChatGptAppPaths(options.userHome), runSync);
+	const candidates = config.codexPath ? [path.resolve(config.codexPath)]
+		: chatGptApps.flatMap((app) => CODEX_RELATIVE_PATHS.map((relative) => path.join(app, relative)));
 	const found = candidates.find((candidate) => existsSync(candidate));
 	if (!found) {
 		throw notFoundError(
 			"Codex app-server",
 			candidates,
 			"codexPath",
-			"Find the OpenAI-signed \"codex\" executable inside ChatGPT.app.",
+			"Install or update the official ChatGPT macOS app (https://chatgpt.com/download), then open it.",
 			options.configPath,
+			chatGptApps.find((app) => existsSync(app)),
 		);
 	}
-	const codexPath = realpathSync(found);
-	verifySignedBinary(codexPath, runSync);
+	return realpathSync(found);
+}
+
+/** Resolve and verify the Codex app-server executable. */
+export function resolveOfficialCodex(options: ResolveOfficialOptions = {}): string {
+	const codexPath = locateOfficialCodex(options);
+	verifySignedBinary(codexPath, options.runSync ?? productionRunSync);
 	return codexPath;
 }
 
-export function verifyOfficialDirectBroker(options: ResolveOfficialComputerUseClientOptions = {}) {
+const cuaReplServerSchema = z.object({
+	command: z.string().min(1),
+	args: z.array(z.string()).default([]),
+	env: z.record(z.string(), z.string()).default({}),
+}).catchall(z.json());
+const cuaReplConfigSchema = z.object({ mcpServers: z.object({ cua_repl: cuaReplServerSchema }) });
+
+export type CuaReplServer = z.infer<typeof cuaReplServerSchema>;
+
+export interface OfficialCuaRepl {
+	/** The `.mcp.json` that ChatGPT generated for its unified Computer Use plugin. */
+	configPath: string;
+	/** ChatGPT's `cua_repl` MCP server entry, passed to the app-server unchanged apart from `cwd`. */
+	server: CuaReplServer;
+	nodeReplPath: string;
+	computerUseAppPath: string;
+	clientBuild: string;
+}
+
+function plistValue(appPath: string, key: string, runSync: RunSync): string | undefined {
+	const result = runSync("/usr/bin/plutil", ["-extract", key, "raw", path.join(appPath, "Contents", "Info.plist")]);
+	const value = (result.stdout ?? "").trim();
+	return result.status === 0 && value ? value : undefined;
+}
+
+function verifiedExecutable(executable: string, runSync: RunSync): string {
+	if (!existsSync(executable)) {
+		throw new BrokerVerificationError(`${executable}, named by ChatGPT's Computer Use config, does not exist. ${outOfStepHint()}`);
+	}
+	const canonical = realpathSync(executable);
+	verifySignedBinary(canonical, runSync);
+	return canonical;
+}
+
+/**
+ * Read ChatGPT's own cua_repl server entry without verifying it. ChatGPT writes it, with this account's
+ * paths filled in, to its plugin cache when it starts; the copy for the installed ChatGPT version is
+ * authoritative.
+ */
+interface CuaReplServerSource {
+	configPath: string;
+	server: CuaReplServer;
+}
+
+function readCuaReplServer(codexPath: string, options: ResolveOfficialOptions): CuaReplServerSource {
+	const runSync = options.runSync ?? productionRunSync;
+	const config = options.configPath ? readOfficialPathConfig(options.configPath) : {};
+	const userHome = options.userHome ?? os.userInfo().homedir;
+	let configPath = config.cuaReplConfigPath ? path.resolve(config.cuaReplConfigPath) : undefined;
+	if (!configPath) {
+		const chatGptApp = /^(.*?\.app)\/Contents\/Resources\//.exec(codexPath)?.[1];
+		const version = chatGptApp ? plistValue(chatGptApp, "CFBundleShortVersionString", runSync) : undefined;
+		if (!chatGptApp || !version) {
+			throw new BrokerVerificationError(`Could not tell which ChatGPT version contains ${codexPath}. Set "cuaReplConfigPath" to ChatGPT's unified-computer-use .mcp.json ${options.configPath ? `in ${options.configPath}` : "in the Computer Use config.json in the state directory"}.`);
+		}
+		configPath = path.join(userHome, CUA_REPL_CACHE_RELATIVE_PATH, version, ".mcp.json");
+		if (!existsSync(configPath)) {
+			throw new UnifiedRuntimeUnavailableError(`ChatGPT ${version} has not prepared its Computer Use runtime (expected ${configPath}). Either ChatGPT has not started since it updated, or OpenAI has not turned on the unified Computer Use runtime for this ChatGPT account. Open ChatGPT (\`open -a ChatGPT\`), wait for it to finish starting, then retry. If the file is still missing, run /reload in Pi or restart the MCP server to switch to the older Computer Use tools.`);
+		}
+	}
+	let server: CuaReplServer;
+	try {
+		server = cuaReplConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf8"))).mcpServers.cua_repl;
+	} catch (error) {
+		if (!existsSync(configPath)) throw notFoundError("ChatGPT's Computer Use config", [configPath], "cuaReplConfigPath", "Open ChatGPT so it can prepare Computer Use.", options.configPath);
+		throw new BrokerVerificationError(`ChatGPT's Computer Use config at ${configPath} has an unexpected shape (${error instanceof Error ? error.message.split("\n")[0] : String(error)}). ${outOfStepHint()}`);
+	}
+	return { configPath, server };
+}
+
+/** Read ChatGPT's cua_repl server entry for the installed ChatGPT, without signature checks, to describe its tools. */
+export function readOfficialCuaReplServer(options: ResolveOfficialOptions = {}): CuaReplServer {
+	return readCuaReplServer(locateOfficialCodex(options), options).server;
+}
+
+/** Read ChatGPT's cua_repl server entry and verify every official executable it names. */
+export function resolveOfficialCuaRepl(codexPath: string, options: ResolveOfficialOptions = {}): OfficialCuaRepl {
+	const runSync = options.runSync ?? productionRunSync;
+	const userHome = options.userHome ?? os.userInfo().homedir;
+	const { configPath, server } = readCuaReplServer(codexPath, options);
+	const nodeRepls = [server.command, ...server.args].filter((part) => path.isAbsolute(part) && path.basename(part) === "node_repl");
+	if (nodeRepls.length !== 1) {
+		throw new BrokerVerificationError(`ChatGPT's Computer Use config at ${configPath} does not name exactly one node_repl executable. ${outOfStepHint()}`);
+	}
+	const nodeReplPath = verifiedExecutable(nodeRepls[0]!, runSync);
+	if (server.env.NODE_REPL_NODE_PATH) verifiedExecutable(server.env.NODE_REPL_NODE_PATH, runSync);
+	const computerUseAppPath = server.env.SKY_CUA_SERVICE_PATH ?? path.join(userHome, ".codex", COMPUTER_USE_APP_RELATIVE_PATH);
+	const servicePath = path.join(computerUseAppPath, SERVICE_RELATIVE_PATH);
+	if (!existsSync(servicePath)) {
+		throw notFoundError("Official Computer Use service", [servicePath], "cuaReplConfigPath", "Open ChatGPT and install its Computer Use component.", options.configPath);
+	}
+	verifySignedBinary(realpathSync(servicePath), runSync);
+	const clientBuild = plistValue(computerUseAppPath, "CFBundleVersion", runSync);
+	if (!clientBuild) throw new BrokerVerificationError("Could not verify the official Computer Use build");
+	return { configPath, server, nodeReplPath, computerUseAppPath, clientBuild };
+}
+
+export function verifyOfficialDirectBroker(options: ResolveOfficialOptions = {}) {
 	const runSync = options.runSync ?? productionRunSync;
 	const codexPath = resolveOfficialCodex({ ...options, runSync });
-	const client = resolveOfficialComputerUseClient({ ...options, runSync });
 	const version = runSync(codexPath, ["--version"]);
 	if (version.status !== 0 || !/^codex-cli\s+\d+\./.test((version.stdout ?? "").trim())) {
 		throw new BrokerVerificationError("Could not verify the app-bundled Codex app-server version");
 	}
-	const build = runSync("/usr/bin/plutil", ["-extract", "CFBundleVersion", "raw", path.join(client.appPath, "Contents", "Info.plist")]);
-	const clientBuild = (build.stdout ?? "").trim();
-	if (build.status !== 0 || !clientBuild) {
-		throw new BrokerVerificationError("Could not verify the official Computer Use client build");
-	}
-	return { brokerVersion: (version.stdout ?? "").trim(), clientBuild, client, codexPath };
+	const cuaRepl = resolveOfficialCuaRepl(codexPath, { ...options, runSync });
+	return { brokerVersion: (version.stdout ?? "").trim(), clientBuild: cuaRepl.clientBuild, cuaRepl, codexPath };
 }
 
 function buildBrokerEnv(codexHome: string, tempRoot: string): NodeJS.ProcessEnv {
@@ -302,48 +392,12 @@ function normalizeBrokerError(error: Error, stderr: string): Error {
 		: error;
 }
 
-export function buildDirectAppServerArgs(mcpCwd = COMPUTER_USE_PLUGIN_ROOT, clientPath = COMPUTER_USE_CLIENT_PATH): string[] {
-	const mcpTable = `{"computer-use" = { command = ${JSON.stringify(clientPath)}, args = ["mcp"], cwd = ${JSON.stringify(mcpCwd)}, enabled = true, startup_timeout_sec = 30, tool_timeout_sec = 120 }}`;
-	const disabledProvider = '{ name = "Direct dispatch disabled provider", base_url = "http://127.0.0.1:9/v1", wire_api = "responses", request_max_retries = 0, stream_max_retries = 0, supports_websockets = false, requires_openai_auth = false }';
-	return [
-		"-c", 'model_provider="direct_disabled"',
-		"-c", 'model="direct-disabled"',
-		"-c", `model_providers.direct_disabled=${disabledProvider}`,
-		"-c", "features.shell_tool=false",
-		"-c", "features.unified_exec=false",
-		"-c", "features.multi_agent=false",
-		"-c", "features.memories=false",
-		"-c", "memories.use_memories=false",
-		"-c", "memories.generate_memories=false",
-		"-c", "features.remote_plugin=false",
-		"-c", "features.plugins=false",
-		"-c", "features.remote_control=false",
-		"-c", "features.hooks=false",
-		"-c", "analytics.enabled=false",
-		"-c", 'otel.exporter="none"',
-		"-c", 'web_search="disabled"',
-		"-c", 'history.persistence="none"',
-		"-c", `mcp_servers=${mcpTable}`,
-		"-c", "plugins={}",
-		"app-server", "--stdio",
-	];
-}
-
 function processExists(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
 		return true;
-	} catch (error: any) {
-		return error?.code === "EPERM";
-	}
-}
-
-function processGroupExists(pid: number): boolean {
-	try {
-		process.kill(-pid, 0);
-		return true;
-	} catch (error: any) {
-		return error?.code === "EPERM";
+	} catch (error) {
+		return error instanceof Error && "code" in error && error.code === "EPERM";
 	}
 }
 
@@ -479,7 +533,7 @@ async function terminateGroup(
 		}
 	}
 	for (let elapsed = 0; elapsed < 1500; elapsed += 25) {
-		if (!processGroupExists(pid) && [...descendants].every((child) => !processExists(child))) break;
+		if (!processExists(-pid) && [...descendants].every((child) => !processExists(child))) break;
 		await new Promise((resolve) => setTimeout(resolve, 25));
 	}
 	let cwdSurvivors = new Set<number>();
@@ -488,27 +542,63 @@ async function terminateGroup(
 	for (const survivor of cwdSurvivors) {
 		try { process.kill(survivor, "SIGKILL"); } catch { /* exited */ }
 	}
-	if (processGroupExists(pid) || [...descendants, ...cwdSurvivors].some((child) => processExists(child))) {
+	if (processExists(-pid) || [...descendants, ...cwdSurvivors].some((child) => processExists(child))) {
 		cleanupError ??= new Error("Official app-server process tree did not terminate");
 	}
 	if (cleanupError) throw cleanupError;
 }
 
-export interface OfficialDirectToolSession {
+/** Serialise JSON as a TOML value for the app-server's `-c key=value` overrides. */
+function toToml(value: JsonValue): string {
+	if (value === null) throw new Error("TOML has no null value");
+	if (Array.isArray(value)) return `[${value.map(toToml).join(", ")}]`;
+	if (value instanceof Object) {
+		const entries = Object.entries(value).filter((entry): entry is [string, JsonValue] => entry[1] !== undefined);
+		return `{ ${entries.map(([key, item]) => `${JSON.stringify(key)} = ${toToml(item)}`).join(", ")} }`;
+	}
+	// JSON strings, numbers and booleans are valid TOML once DEL, which JSON leaves raw, is escaped.
+	return JSON.stringify(value).replaceAll("\u007f", "\\u007F");
+}
+
+type RequestKind = "control" | "tool" | "turn-end" | "cleanup";
+
+export interface OfficialCuaReplSession {
 	call(
-		method: DirectMethod,
-		args: DirectToolArguments,
+		tool: CuaReplTool,
+		args: CuaReplArguments,
 		options?: Pick<DirectBrokerOptions, "timeoutMs" | "signal" | "onElicitation">,
 	): Promise<DirectBrokerResult>;
+	/** Tell the official runtime this agent turn ended, as ChatGPT's Stop hook does. REPL bindings survive. */
+	endTurn(): Promise<void>;
 	close(): Promise<void>;
 }
 
-export async function createOfficialDirectToolSession(
+export async function createOfficialCuaReplSession(
 	options: DirectBrokerOptions = {},
-): Promise<OfficialDirectToolSession> {
+): Promise<OfficialCuaReplSession> {
 	const verification = options.skipSignatureVerification
-		? { brokerVersion: "test-app-server", clientBuild: "test-client", client: undefined, codexPath: undefined }
-		: verifyOfficialDirectBroker({ configPath: options.configPath });
+		? { brokerVersion: "test-app-server", clientBuild: "test-client", server: undefined, codexPath: undefined, isCurrent: () => true }
+		: (() => {
+			const verified = verifyOfficialDirectBroker({ configPath: options.configPath });
+			const { cuaRepl } = verified;
+			// Sparkle can replace ChatGPT while this session's signed processes keep running.
+			// Check file identities, not tool-result text, and never replay an action after an update.
+			const files = [
+				verified.codexPath, cuaRepl.nodeReplPath, cuaRepl.configPath,
+				path.join(cuaRepl.computerUseAppPath, SERVICE_RELATIVE_PATH),
+				...(cuaRepl.server.env.NODE_REPL_NODE_PATH ? [cuaRepl.server.env.NODE_REPL_NODE_PATH] : []),
+			].map((file) => ({ file, stat: statSync(file, { bigint: true }) }));
+			const isCurrent = (): boolean => {
+				try {
+					return files.every(({ file, stat }) => {
+						const now = statSync(file, { bigint: true });
+						return now.dev === stat.dev && now.ino === stat.ino && now.size === stat.size
+							&& now.mtimeNs === stat.mtimeNs && now.ctimeNs === stat.ctimeNs;
+					});
+				} catch { return false; }
+			};
+			return { ...verified, server: cuaRepl.server, isCurrent };
+		})();
 	const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pi-direct-computer-use."));
 	const codexHome = path.join(tempRoot, "codex-home");
 	const workDir = path.join(tempRoot, "work");
@@ -526,6 +616,10 @@ export async function createOfficialDirectToolSession(
 	let modelTurnsStarted = 0;
 	let ephemeralThread = false;
 	let threadId = "";
+	let turnId = randomUUID();
+	let turnActive = false;
+	let cleanupRequestId: string | undefined;
+	let toolResponse: { id: string; done: Promise<void>; finish(): void } | undefined;
 	let closed = false;
 	let closePromise: Promise<void> | undefined;
 	let callActive = false;
@@ -548,33 +642,78 @@ export async function createOfficialDirectToolSession(
 		rejectAll(fatalError);
 		void ensureTerminated().catch(() => undefined);
 	};
+	const cancel = (error: Error): void => {
+		fatalError ??= error;
+		rejectAll(fatalError);
+		// Cancellation and tool timeouts leave the signed transport usable.
+		void close().catch(() => undefined);
+	};
 	const send = (message: JsonValue): void => {
 		if (!proc?.stdin.writable) throw new Error("Official app-server stdin is unavailable");
 		proc.stdin.write(`${JSON.stringify(message)}\n`, "utf8");
 	};
-	const request = (methodName: string, params: JsonValue, timeoutMs: number): Promise<JsonValue> => {
+	const request = (methodName: string, params: JsonValue, timeoutMs: number, kind: RequestKind = "control"): Promise<JsonValue> => {
 		const id = String(nextId++);
+		if (kind === "cleanup") cleanupRequestId = id;
+		if (kind === "tool") {
+			let finish!: () => void;
+			const done = new Promise<void>((resolve) => { finish = resolve; });
+			toolResponse = { id, done, finish };
+		}
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				pending.delete(id);
-				const error = new Error(`Official app-server request timed out: ${methodName}`);
+				const recovery = kind === "tool"
+					? `The target app may be unresponsive. ${STUCK_SERVICE_HINT}`
+					: `Retry once. If it times out again: ${outOfStepHint(verification.brokerVersion)}`;
+				const error = new Error(`Official app-server request timed out: ${methodName}. ${recovery}`);
 				reject(error);
-				fail(error);
+				if (kind === "tool") cancel(error);
+				// A stalled turn-ended notification must not fail the session.
+				else if (kind === "control") fail(error);
 			}, timeoutMs);
 			pending.set(id, { resolve, reject, timer });
 			try { send({ method: methodName, id, params }); }
 			catch (error) {
 				clearTimeout(timer);
 				pending.delete(id);
+				if (toolResponse?.id === id) { toolResponse.finish(); toolResponse = undefined; }
 				reject(error instanceof Error ? error : new Error(String(error)));
 			}
 		});
+	};
+	const toolCall = (tool: string, args: JsonObject, timeoutMs: number, kind: RequestKind) => request("mcpServer/tool/call", {
+		threadId, server: CUA_REPL_SERVER, tool, arguments: args,
+		_meta: { "x-codex-turn-metadata": { thread_id: threadId, session_id: threadId, turn_id: turnId } },
+	}, timeoutMs, kind);
+	const drainToolResponse = (timeoutMs: number): Promise<boolean> => {
+		if (!toolResponse) return Promise.resolve(true);
+		const response = toolResponse;
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => resolve(false), timeoutMs);
+			void response.done.then(() => { clearTimeout(timer); resolve(true); });
+		});
+	};
+	// Best effort: the turn's requests already ran, so their results stand. At worst the
+	// shared service keeps showing this session's cursor.
+	const sendTurnEnded = async (kind: "turn-end" | "cleanup"): Promise<void> => {
+		if (!turnActive) return;
+		turnActive = false;
+		try {
+			await toolCall("turn_ended", { hook_event_name: "Stop", session_id: threadId, turn_id: turnId }, 3_000, kind);
+		} catch { /* see above */ }
+		turnId = randomUUID();
 	};
 
 	const close = (): Promise<void> => {
 		closePromise ??= (async () => {
 			closed = true;
 			rejectAll(new Error("Official app-server closed"));
+			// A rejected caller is not a completed native request. Ending its turn too
+			// early can let the late request recreate the cursor.
+			if (turnActive && !termination && proc?.stdin.writable && await drainToolResponse(1_000) && !termination) {
+				await sendTurnEnded("cleanup");
+			}
 			let cleanupError: Error | undefined;
 			try {
 				await ensureTerminated();
@@ -600,8 +739,48 @@ export async function createOfficialDirectToolSession(
 		if (!command) throw new BrokerVerificationError("The Codex app-server was not verified");
 		let commandArgs = options.appServerArgs;
 		if (!commandArgs) {
-			if (!verification.client) throw new BrokerVerificationError("The official Computer Use client was not verified");
-			commandArgs = buildDirectAppServerArgs(workDir, verification.client.clientPath);
+			assert(verification.server && verification.codexPath, "Test brokers must supply appServerArgs");
+			// ChatGPT launches node_repl through a shell that exports BROWSER_USE_ACCESS_EXECUTOR_ID,
+			// empty when ChatGPT supplies none. Any value makes the runtime ask ChatGPT's per-turn browser
+			// access grant host, which only ChatGPT runs. By the owner's choice, node_repl starts directly so
+			// browser surfaces work without that grant. Newer ChatGPT starts node_repl directly with
+			// --require-browser-access, which forces the same grant, so the adapter drops that flag.
+			// The app-server runs with a private HOME; the runtime finds the shared Computer Use service
+			// socket under the account's real home.
+			const launch = [verification.server.command, ...verification.server.args];
+			const nodeRepl = launch.findIndex((part) => path.isAbsolute(part) && path.basename(part) === "node_repl");
+			const server = {
+				...verification.server,
+				command: launch[nodeRepl]!,
+				args: launch.slice(nodeRepl + 1).filter((arg) => arg !== REQUIRE_BROWSER_ACCESS_FLAG && !arg.startsWith(`${REQUIRE_BROWSER_ACCESS_FLAG}=`)),
+				env: { ...verification.server.env, HOME: os.userInfo().homedir },
+				cwd: workDir,
+				enabled: true,
+			};
+			const mcpTable = toToml({ [CUA_REPL_SERVER]: server });
+			const disabledProvider = '{ name = "Direct dispatch disabled provider", base_url = "http://127.0.0.1:9/v1", wire_api = "responses", request_max_retries = 0, stream_max_retries = 0, supports_websockets = false, requires_openai_auth = false }';
+			commandArgs = [
+				"-c", 'model_provider="direct_disabled"',
+				"-c", 'model="direct-disabled"',
+				"-c", `model_providers.direct_disabled=${disabledProvider}`,
+				"-c", "features.shell_tool=false",
+				"-c", "features.unified_exec=false",
+				"-c", "features.multi_agent=false",
+				"-c", "features.memories=false",
+				"-c", "memories.use_memories=false",
+				"-c", "memories.generate_memories=false",
+				"-c", "features.remote_plugin=false",
+				"-c", "features.plugins=false",
+				"-c", "features.remote_control=false",
+				"-c", "features.hooks=false",
+				"-c", "analytics.enabled=false",
+				"-c", 'otel.exporter="none"',
+				"-c", 'web_search="disabled"',
+				"-c", 'history.persistence="none"',
+				"-c", `mcp_servers=${mcpTable}`,
+				"-c", "plugins={}",
+				"app-server", "--stdio",
+			];
 		}
 		proc = spawn(command, commandArgs, {
 			cwd: workDir,
@@ -615,9 +794,14 @@ export async function createOfficialDirectToolSession(
 		if (proc.pid) options.onSpawn?.(proc.pid);
 		proc.stdin.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") fail(error); });
 		proc.stderr.setEncoding("utf8");
-		proc.stderr.on("data", (chunk: string) => { if (stderr.length < 16_384) stderr += chunk.slice(0, 16_384 - stderr.length); });
+		proc.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-16_384); });
 		proc.once("error", (error) => fail(error));
-		proc.once("close", (code) => { if (!closed && pending.size > 0) fail(new Error(`Official app-server exited before completing the request (${code ?? "unknown"})`)); });
+		proc.once("close", (code) => {
+			if (pending.size === 0) return;
+			// eslint-disable-next-line no-control-regex
+			const output = stderr.replace(/\u001b\[[0-9;]*m/g, "").trim().split("\n").slice(-6).join("\n").slice(-1_000);
+			fail(new Error(`Official app-server exited before completing the request (${code ?? "unknown"})${output ? `. It reported:\n${output}\n` : ". "}${outOfStepHint(verification.brokerVersion)}`));
+		});
 
 		const processProtocolLine = (line: string): void => {
 			let parsedMessage: ReturnType<typeof protocolMessageSchema.safeParse>;
@@ -630,14 +814,20 @@ export async function createOfficialDirectToolSession(
 				fail(new Error("Official app-server unexpectedly emitted model-turn activity during direct dispatch"));
 				return;
 			}
-			if (fatalError) return;
+			if (toolResponse?.id === String(message.id) && (message.result !== undefined || message.error !== undefined)) {
+				toolResponse.finish();
+				toolResponse = undefined;
+			}
+			// After shutdown starts, only its own reply may complete. Continue
+			// detecting malformed output and model activity before this filter.
+			if ((fatalError || closed) && String(message.id) !== cleanupRequestId) return;
 			try {
 				if (message.id != null && (message.result !== undefined || message.error !== undefined)) {
 					const waiter = pending.get(String(message.id));
 					if (!waiter) return;
 					pending.delete(String(message.id));
 					clearTimeout(waiter.timer);
-					if (message.error) waiter.reject(new Error(`Official app-server error: ${message.error.message ?? "unknown"}`));
+					if (message.error) waiter.reject(new Error(`Official app-server error: ${message.error.message ?? "unknown"}. ${outOfStepHint(verification.brokerVersion)}`));
 					else waiter.resolve(message.result ?? null);
 					return;
 				}
@@ -685,7 +875,7 @@ export async function createOfficialDirectToolSession(
 	}
 
 	return {
-		async call(method, args, callOptions = {}) {
+		async call(tool, args, callOptions = {}) {
 			if (closed) throw new DirectBrokerCallError("Official direct Computer Use session is closed", true);
 			if (callActive) throw new DirectBrokerCallError("Official direct Computer Use session does not allow concurrent calls", false);
 			callActive = true;
@@ -695,17 +885,22 @@ export async function createOfficialDirectToolSession(
 			let abortHandler: (() => void) | undefined;
 			try {
 				if (callOptions.signal) {
-					abortHandler = () => fail(new Error("Direct Computer Use request cancelled"));
+					abortHandler = () => cancel(new Error("Direct Computer Use request cancelled"));
 					if (callOptions.signal.aborted) abortHandler();
 					else callOptions.signal.addEventListener("abort", abortHandler, { once: true });
 				}
 				if (fatalError) throw fatalError;
-				const raw = await request("mcpServer/tool/call", { threadId, server: "computer-use", tool: method, arguments: args }, callOptions.timeoutMs ?? 120_000);
+				if (!verification.isCurrent()) {
+					throw new Error("The verified Computer Use runtime changed or became unavailable on disk. This call was not dispatched. Retry after ChatGPT finishes updating; the next call starts a freshly verified session and previous REPL bindings are lost.");
+				}
+				turnActive = true;
+				const raw = await toolCall(tool, args, callOptions.timeoutMs ?? 120_000, "tool");
 				directCalls = 1;
 				if (modelTurnsStarted !== 0) throw new BrokerVerificationError("Model-turn activity was observed during direct dispatch");
 				const result = directResultSchema.parse(raw);
+				const stuck = result.isError && result.content.some((block) => block.type === "text" && String(block.text ?? "").includes(STUCK_SERVICE_ERROR));
 				return {
-					content: result.content,
+					content: stuck ? [...result.content, { type: "text", text: STUCK_SERVICE_HINT }] : result.content,
 					structuredContent: result.structuredContent,
 					isError: result.isError === true,
 					brokerVersion: verification.brokerVersion,
@@ -727,21 +922,26 @@ export async function createOfficialDirectToolSession(
 				callActive = false;
 			}
 		},
+		async endTurn() {
+			if (closed || fatalError || callActive) return;
+			await sendTurnEnded("turn-end");
+		},
 		close,
 	};
 }
 
-export async function callOfficialDirectTool(
-	method: DirectMethod,
-	args: DirectToolArguments,
+/** Run one call in a fresh session, then end its turn and tear the session down. */
+export async function callOfficialCuaRepl(
+	tool: CuaReplTool,
+	args: CuaReplArguments,
 	options: DirectBrokerOptions = {},
 ): Promise<DirectBrokerResult> {
-	let session: OfficialDirectToolSession | undefined;
+	let session: OfficialCuaReplSession | undefined;
 	let result: DirectBrokerResult | undefined;
 	let failure: unknown;
 	try {
-		session = await createOfficialDirectToolSession(options);
-		result = await session.call(method, args, options);
+		session = await createOfficialCuaReplSession(options);
+		result = await session.call(tool, args, options);
 	} catch (error) {
 		failure = error;
 	}
@@ -753,10 +953,12 @@ export async function callOfficialDirectTool(
 		}
 	} catch (cleanupError) {
 		const closeFailure = cleanupError instanceof Error ? cleanupError : new Error(String(cleanupError));
-		if (closeFailure.message !== "Official direct Computer Use broker cleanup failed") {
-			throw new DirectBrokerCallError(closeFailure.message, true, closeFailure, failure instanceof DirectBrokerCallError ? failure : {});
-		}
-		throw new DirectBrokerCallError(closeFailure.message, false, closeFailure, failure instanceof DirectBrokerCallError ? failure : {});
+		throw new DirectBrokerCallError(
+			closeFailure.message,
+			closeFailure.message !== "Official direct Computer Use broker cleanup failed",
+			closeFailure,
+			failure instanceof DirectBrokerCallError ? failure : {},
+		);
 	}
 	if (failure) {
 		if (failure instanceof DirectBrokerCallError) {
@@ -764,6 +966,6 @@ export async function callOfficialDirectTool(
 		}
 		throw failure;
 	}
-	if (!result) throw new DirectBrokerCallError("Official direct Computer Use ended without a result", cleanupVerified);
+	assert(result, "A successful Computer Use call returns a result");
 	return { ...result, brokerCleanupVerified: true };
 }
