@@ -288,7 +288,7 @@ test("lsof warnings about unrelated unstatable volumes do not fail broker cleanu
 		const { script } = await makeFake(root);
 		const lsof = path.join(root, "lsof.sh");
 		await writeFile(lsof, `#!/bin/sh\nfor arg in "$@"; do [ "$arg" != "-w" ] || exec /usr/sbin/lsof "$@"; done\necho "lsof: WARNING: can't stat() hfs file system /private/var/folders/zz/T/mounted-image" >&2\nexit 1\n`, { mode: 0o700 });
-		const result = await callOfficialDirectTool("list_apps", {}, { ...options(script), cwdEnumeratorCommand: lsof });
+		const result = await callOfficialCuaRepl("js", { code: "1" }, { ...options(script), cwdEnumeratorCommand: lsof });
 		assert.equal(result.isError, false);
 		assert.equal(result.brokerCleanupVerified, true);
 	} finally { await rm(root, { recursive: true, force: true }); }
